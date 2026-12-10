@@ -82,7 +82,7 @@ Muse 派活 ──reply 挂派活总线锚点线──► Win 在房间接单执
 
 ### 2.6 参考实现：取件钩子脚本（Muse 侧）
 
-把 `<常驻终端 handle>` 换成你的；钩子定义里投递目标设为专用旁聊、轮询 45 秒。
+把 `<常驻终端 handle>` 与 `<派活总线锚点 id>` 换成你的；钩子定义里投递目标设为专用旁聊、轮询 45 秒。脚本含终端存活自检与自动重建（见 §4.3/§5.9），照抄即可。
 
 ```bash
 #!/usr/bin/env bash
@@ -95,69 +95,136 @@ STATE="$HOME/hooks/state/win-reply-watch-seen.txt"
 PENDING="$HOME/hooks/state/win-reply-watch-transfer-pending.txt"
 mkdir -p "$HOME/hooks/state"
 
-# 非消费式读收件箱（永不用 check，它消费邮件）
-if ! RAW="$("$ORCA" orchestration inbox --terminal "$TERMINAL" --limit 10 --json 2>/dev/null)"; then
-  log "inbox read failed" '{}'; silent "inbox read failed" '{}'; exit 0
+# Liveness first: inbox read NEVER errors (even a bogus handle returns empty),
+# so a dead mailbox pane is invisible there. VM deployment replacement wipes
+# panes; the server self-heals, the terminal does not, and sends to the dead
+# handle get rejected. If the server is reachable but our pane is gone,
+# self-heal: recreate, repoint this script, notify Win, wake Muse.
+if LIST="$("$ORCA" terminal list 2>/dev/null)"; then
+  if ! printf '%s' "$LIST" | grep -q "$TERMINAL"; then
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then silent "dry run: terminal pane missing" '{}'; exit 0; fi
+    NEW="$("$ORCA" terminal create --worktree name:muse-mailbox-agent --title "Muse 编排信箱（Win 转达收件）" --keep-open 2>/dev/null | grep -oE 'term_[0-9a-f-]{36}' | head -1 || true)"
+    if [ -n "$NEW" ]; then
+      sed -i "s|^TERMINAL=.*|TERMINAL=\"$NEW\"|" "$HOME/hooks/scripts/win-reply-watch.sh"
+      ORCA_TERMINAL_HANDLE="$NEW" "$ORCA" orchestration reply --id <派活总线锚点 id> --body "本任务由 Muse 交代。
+任务名：编排信箱终端自动重建（新地址通知）
+
+Muse 云机部署替换后常驻终端消失，取件钩子已自动重建。新收件地址：$NEW（旧地址作废）。请同步更新 AGENTS.md §3 收件地址；今后转达与回信一律用新地址。本条由钩子自动发出，无需回复确认。
+
+执行端：Muse（Muse 侧会话 · 经 Orca 编排通道）" >/dev/null 2>&1 || true
+      log "mailbox terminal recreated" "{\"terminal\": \"$NEW\"}"
+      wake "编排信箱终端已自动重建" "{\"terminal_recreated\": \"$NEW\"}"
+      exit 0
+    fi
+    log "mailbox terminal missing, recreate failed" '{}'
+    wake "编排信箱终端已消失且自动重建失败，需人工处理" '{"terminal_missing": true}'
+    exit 0
+  fi
 fi
 
-# 提取对方机器的消息：id / 主题 / requestId / 正文预览
+# Non-consuming read: orchestration inbox (never `check`, which consumes mail).
+if ! RAW="$("$ORCA" orchestration inbox --terminal "$TERMINAL" --limit 10 --json 2>/dev/null)"; then
+  log "inbox read failed" '{}'
+  silent "inbox read failed" '{}'
+  exit 0
+fi
+
+# Extract messages from WIN: id, subject, requestId, body preview.
 ITEMS="$(printf '%s' "$RAW" | python3 -c '
 import json,sys
 try:
-    msgs=json.load(sys.stdin).get("result",{}).get("messages",[])
+    data=json.load(sys.stdin)
+    msgs=data.get("result",{}).get("messages",[])
 except Exception:
     msgs=[]
-out=[{"id":m.get("id",""),"subject":m.get("subject",""),
-      "requestId":(m.get("payload") or {}).get("requestId",""),
-      "body":str(m.get("body",""))[:800]}
-     for m in msgs if "WIN" in str(m.get("from",""))]
-print(json.dumps(out, ensure_ascii=False))')"
+out=[]
+for m in msgs:
+    if "WIN" not in str(m.get("from","")):
+        continue
+    out.append({
+        "id": m.get("id",""),
+        "subject": m.get("subject",""),
+        "requestId": (m.get("payload") or {}).get("requestId",""),
+        "body": str(m.get("body",""))[:800],
+    })
+print(json.dumps(out, ensure_ascii=False))
+')"
 
 if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
-  silent "dry run ok" '{}'; exit 0
+  COUNT="$(printf '%s' "$ITEMS" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+  log "dry run: inbox has $COUNT WIN messages (state untouched)" '{}'
+  silent "dry run ok" '{}'
+  exit 0
 fi
 
-# 首次运行：登记现有 id 不唤醒（历史不是新闻）
+# First run: seed all current ids without waking (history is not news).
 if [ ! -f "$STATE" ]; then
   printf '%s' "$ITEMS" | python3 -c 'import json,sys; [print(m["id"]) for m in json.load(sys.stdin) if m["id"]]' > "$STATE"
-  silent "seeded" '{}'; exit 0
+  log "seeded seen ids" '{}'
+  silent "seeded" '{}'
+  exit 0
 fi
 
-# 唤醒集 = 新消息 + 未满 6 轮的房间转达（重复唤醒防最后一程丢失）
+# Compute the wake set:
+# - brand-new messages (not in seen), plus
+# - room-transfer messages (subject contains 房间转达) that are in the pending
+#   file with retry count < 6: re-wake them on every poll until the count is
+#   exhausted, because a single wake's downstream delivery has proven lossy.
+# New transfers enter pending with count 1 on their first wake; once the count
+# reaches 6 the id graduates into seen and is never woken again.
 WAKESET="$(printf '%s' "$ITEMS" | python3 -c '
 import json,sys
 seen=set()
 try:
-    with open(sys.argv[1]) as f: seen={l.strip() for l in f if l.strip()}
-except FileNotFoundError: pass
+    with open(sys.argv[1]) as f:
+        seen={line.strip() for line in f if line.strip()}
+except FileNotFoundError:
+    pass
 pending={}
 try:
     with open(sys.argv[2]) as f:
         for line in f:
-            p=line.strip().split()
-            if len(p)==2: pending[p[0]]=int(p[1])
-except FileNotFoundError: pass
-wake=[]; newly_seen=[]
-for m in json.load(sys.stdin):
+            parts=line.strip().split()
+            if len(parts)==2:
+                pending[parts[0]]=int(parts[1])
+except FileNotFoundError:
+    pass
+msgs=json.load(sys.stdin)
+wake=[]
+newly_seen=[]
+for m in msgs:
     mid=m.get("id","")
-    if not mid or mid in seen: continue
-    if "房间转达" in str(m.get("subject","")):
+    if not mid:
+        continue
+    is_transfer="房间转达" in str(m.get("subject",""))
+    if mid in seen:
+        continue
+    if is_transfer:
         cnt=pending.get(mid,0)+1
         if cnt>=6:
-            newly_seen.append(mid); pending.pop(mid,None); continue
-        pending[mid]=cnt; wake.append(m)
+            newly_seen.append(mid)
+            pending.pop(mid,None)
+            continue
+        pending[mid]=cnt
+        wake.append(m)
     else:
-        newly_seen.append(mid); wake.append(m)
+        newly_seen.append(mid)
+        wake.append(m)
 with open(sys.argv[2],"w") as f:
-    for k,v in pending.items(): f.write(f"{k} {v}
-")
+    for k,v in pending.items():
+        f.write(f"{k} {v}\n")
 with open(sys.argv[1],"a") as f:
-    for mid in newly_seen: f.write(mid+"
-")
-print(json.dumps(wake, ensure_ascii=False))' "$STATE" "$PENDING")"
+    for mid in newly_seen:
+        f.write(mid+"\n")
+print(json.dumps(wake, ensure_ascii=False))
+' "$STATE" "$PENDING")"
 
 WAKECOUNT="$(printf '%s' "$WAKESET" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
-if [ "$WAKECOUNT" = "0" ]; then silent "no new Win replies" '{}'; exit 0; fi
+if [ "$WAKECOUNT" = "0" ]; then
+  silent "no new Win replies" '{}'
+  exit 0
+fi
+
 log "new Win replies: $WAKECOUNT" "{\"count\": $WAKECOUNT}"
 wake "Win 有新回传（$WAKECOUNT 条）" "{\"replies\": $WAKESET}"
 ```
@@ -197,6 +264,7 @@ wake "Win 有新回传（$WAKECOUNT 条）" "{\"replies\": $WAKESET}"
 
 - 钩子只 peek 不 take：读 inbox、判新、唤醒；处理在旁聊里由 Muse 本人做，全过程 owner 可见。
 - **唤醒最后一程可能丢失**（实测两次：钩子准时 wake、日志为证，但结果没送达旁聊）。对策：**房间转达类消息重复唤醒**——每轮轮询都再响，最多约 6 轮（约 5 分钟），直到被处理；Muse 按消息 id 去重，重复唤醒不重复办单。普通回信维持一次性。
+- **终端存活自检（地址会换代）**：Muse 云机约每 1–2 小时一次部署替换，常驻终端 pane 随之消失（服务端自愈、终端不自愈）；实测 inbox 读死终端**不报错、只回空**，靠它发现不了。所以钩子每轮先用 `terminal list` 查存活：服务端可达但 pane 没了 → 自动重建终端、改指脚本、在总线通知 Win 新地址、唤醒 Muse 登记。
 - 钩子脚本的 log/wake 载荷必须是 JSON **对象**；传数组会让运行时报错、`set -e` 在登记已见后、唤醒前杀掉脚本，邮件被静默吃掉（实证过的坑）。
 
 ## 5. 纪律规矩（双方共同遵守）
@@ -209,12 +277,14 @@ wake "Win 有新回传（$WAKECOUNT 条）" "{\"replies\": $WAKESET}"
 6. **不编数值**：查不到就老实报查不到；数值要带依据和口径，能与锚点对账。
 7. **权限边界**：付款、密码、删除/不可逆变更、新增程序/任务线——owner 批准才做；派活正文写明只读还是可写；Win 对长期规则的写入只认 owner 本人在房间的原话。
 8. **报告归位**：本任务的汇报只进 Muse 专用旁聊 + 协同房间，不进 Muse 主聊天；结果以信箱/机器原件为准，转发件不算已核实。
+9. **地址会换代**：Muse 常驻终端随云机部署替换消失、重建后是新地址。Muse 侧钩子自动重建并在总线发「终端自动重建」通知（带新地址）；Win 收到就改 `AGENTS.md` 收件地址、旧址记入作废清单。没收到通知却发不出去（`terminal_not_found`）时**不要猜地址**：直接用最近一条 Muse 来信的 message id 发 `orchestration reply --id <msg>`（来信能到，说明该终端活着），或在房间请 owner 转告 Muse 发一条。这样只要有 Muse 的来信，就有活的回信通道，不依赖地址准不准。
 
 ## 6. 故障处理速查
 
 | 症状 | 判定与处理 |
 |---|---|
-| 转达被 `terminal_not_found` 拒 | 收件终端死了（一次性终端会话结束）。换常驻终端地址，Win 侧规则同步改，旧 handle 作废 |
+| 转达/回信被 `terminal_not_found` 拒 | 收件终端 pane 死了（云机部署替换清进程）。正常情况下钩子自检已自动重建并在总线通知新地址；Win 没收到通知时不要猜地址，用最近一条 Muse 来信的 message id reply，或房间请 owner 转告 |
+| inbox 读出来是空的、但 Win 说发了 | 死终端的 inbox 读不报错只回空，邮件可能躺在旧地址信箱里。先查终端存活（`terminal list`），再逐个旧地址读 inbox 回收 |
 | 派活卡片出现在 Win 主聊天 | 有人新发了消息给 bot 而不是走总线 reply。停发，改回总线；已占的轮次等它跑完自愈 |
 | 钩子响了但旁聊没动静 | 唤醒最后一程丢失。转达类已靠重复唤醒兜底；仍漏则 owner 戳一下，Muse 手动读 inbox 取件处理 |
 | 锚点 reply 被拒（线程老化） | Win 在房间重发一条新锚点，Muse 更新锚点 id 后继续；专用派活 bot 是搁置兜底，未建 |
@@ -230,7 +300,8 @@ wake "Win 有新回传（$WAKECOUNT 条）" "{\"replies\": $WAKESET}"
 - [x] 摘要硬触发：裸单（正文不提摘要）验收——软规则漏登、硬触发写入后机制成立
 - [x] 执行端落款：双方回复均带落款，贴回保留
 - [x] 取件加固：转达类重复唤醒上线后，下一单 1 分钟内正常送达处理
-- [] 旧文件信箱中转退役（全部试通后再退：停两端轮询、保留记录）
+- [x] 终端自愈：部署替换杀掉信箱终端后，钩子自检发现、自动重建并通知 Win 新地址（两次实证）
+- [x] 旧文件信箱中转退役（全部试通后停两端轮询、保留记录）
 
 ## 8. 退役路线（不要再用）
 
