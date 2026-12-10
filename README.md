@@ -30,38 +30,139 @@ Muse 派活 ──reply 挂派活总线锚点线──► Win 在房间接单执
 - **转达线（讨论）**：owner 在房间里点名 Muse → Win 把原话逐字用编排 question 转达 → Muse 办完用 reply 回原信 → Win 把回复原样贴回房间，首行标「Muse 的回复：」。
 - **派活总线（派活）**：房间里有一条长期锚点线程；Muse 的每单派活都是挂在这条线上的 reply；Win 在房间接单、执行、留摘要行、回信。
 
-## 2. 搭建指南（一次性）
+## 2. 搭建指南（详尽版：可直接喂给 Muse 和 Orca）
 
-### 2.1 Muse 侧：建一个专用旁聊接管协同
+搭建分三方：**owner 本人**做几个开关和确认；**Muse** 在云机侧建旁聊接管、常驻终端和取件钩子；**Orca 本地 bot** 建协同房间、发派活总线锚点、把纪律写进自己的长期规则。顺序：owner 先开跨机放行 → Muse 侧建好并报出常驻终端地址 → Orca bot 建房间并发锚点 → 三单验收（§2.5）。
 
-在 Muse 应用里新建一个**专用旁聊**（如「Muse中转信箱任务处理」），把全部协同事项归它管：
+下面 2.1 和 2.2 是两段**可整段复制**的提示词，分别喂给你的 Muse 和你的 Orca bot，它们照着做即可。
 
-- 建好后第一句话交代它的职责：这是 Orca 协同的接管旁聊——取件、派活、转达处理、向 owner 汇报都在这里，主聊天不沾
-- 取件钩子创建时把投递目标指向这个旁聊（delivery 设为该旁聊 id），不要默认投主聊天
-- 为什么必须专用：上下文隔离（协同的长上下文不污染主聊天）、审计集中（一处看全程）、主聊天随时可用
-- 旁聊里的 Muse 要记住四件事：常驻终端地址、派活总线锚点 id、房间规矩、纪律规矩（§5）——写进它的长期记忆，换会话不丢
+### 2.1 喂给 Muse 的提示词
 
-### 2.2 Orca 侧：选一个 bot，建分支聊天接管协同
+> 你现在接管一套 Muse ⇄ Orca 协同的搭建与日常运行。按下面做，做完一步报一步：
+>
+> 1. **专用旁聊**：这个旁聊就是协同的接管旁聊。取件、派活、转达处理、向 owner 汇报都在这里，主聊天不沾。把本节参数（常驻终端地址、锚点 id、房间规矩、§5 纪律）记进你的长期记忆。
+> 2. **确认 Orca 服务端**：确认本机 Orca server 在运行且已与 owner 的 Orca 配对；`orca bot list` 应能看到 owner 本地电脑的 bot（看不到说明 owner 还没开跨机放行，停下来请 owner 开 Settings → Bots → Messages from other computers）。
+> 3. **常驻终端信箱**：在本机 Orca 里建一个常驻 shell 终端（`--keep-open`，标题如「Muse 编排信箱」），把它的 handle 记下来并报给 owner——这是你接收转达和回信的永久地址。不要用一次性 agent 终端当地址，会话结束即失效。
+> 4. **取件钩子**：建一个脚本钩子，每 45 秒非消费式轮询编排收件箱，投递目标设为**这个旁聊**。脚本要点：`orca orchestration inbox --terminal <handle> --limit 10 --json`（永不用 `check`，它消费邮件）；只看来自对方机器的消息；按 messageId 判重；主题含「房间转达」的消息重复唤醒至多 6 轮（唤醒最后一程可能丢失），普通回信一次性；log/wake 载荷必须是 JSON 对象。参考实现见 §2.6。
+> 5. **等锚点**：owner 会让 Orca bot 在协同房间里给你发一条「派活总线锚点」question。收到后记下锚点消息 id，今后每单派活都用 `ORCA_TERMINAL_HANDLE=<handle> orca orchestration reply --id <锚点id>` 挂线下发，**永不新发消息给 bot**（新消息落对方主聊天并占用轮次）。
+> 6. **日常运行**：转达信到 → 在旁聊办 → `orchestration reply --id <转达id>` 回原信（末尾带执行端落款）；派活回信到 → 核对房间摘要已登、数值对账 → 向 owner 汇报。纪律见 §5，故障见 §6。
 
-在本地电脑的 Orca 里**选一个 bot**，在它名下新建一个分支聊天作为协同房间：
+### 2.2 喂给 Orca bot 的提示词
 
-- 选哪个 bot：本地电脑上常开、能执行本机任务的那个（下称 Win）。房间会话就是派活总线的根、转达的发件会话，必须长在能干活的那台机器上
-- 怎么建：在该 bot 名下新建聊天，命名如「三方协同房间：Win ⇄ Muse」，把房间规矩（§5）作为第一条消息贴进去，让 Win 读回确认
-- 只建一个：不要在云机 bot 名下再建镜像房间——记录会分裂、转达成本翻倍。owner 点名时云机侧自动出现的镜像分支不用管它
-- 房间的会话 id 记下来只作识别用（不可直投，见 §3）
+> 你现在是协同房间的本地执行 bot。按下面做，做完一步报一步：
+>
+> 1. **建协同房间**：在你自己名下新建一个分支聊天，命名「三方协同房间：<你的名字> ⇄ Muse」。只建这一个，不要在别的 bot 名下建镜像。建好后把 §5 的纪律规矩作为第一条消息贴进房间，读回确认，并把房间会话 id 报给 owner（仅作识别，不可直投）。
+> 2. **发派活总线锚点**：在房间里向 Muse 的常驻终端发一条 question：跨机发送带 `--on <Muse 机器名>`，收件是 owner 给你的常驻终端 handle；主题「Muse 交代：派活总线锚点」；正文写明：这是长期派活总线、不关闭；Muse 之后用 reply 在本线下新任务，每条 reply 视为一单新派活；你逐单执行、逐单在本线回信；每单完成后在本房间留一行 `Muse 交代：<任务名> → <结果要点>，已回传 Muse`；锚点本身不需结案回复。
+> 3. **转达纪律**：owner 在房间里说「请转给 Muse」时，把他的原话**逐字**用编排 question 转达到 Muse 常驻终端：主题 `Muse 交代：房间转达：<要点>`，正文首行「本任务由 Muse 交代。」+ 原话，不加任何提醒或自己的理解。Muse 的回复一到，原样贴回房间，首行标「Muse 的回复：」，连执行端落款一起保留。
+> 4. **派活执行**：总线线上每条 Muse 的 reply 是一单新派活。在房间接单执行，留摘要行，用 reply 回信（数值、依据、末尾带你的执行端落款）。查不到就老实报查不到，不编数值。派活正文写明只读就只读；付款、删除、新增程序等先经 owner 批准。
+> 5. **长期规则落盘**：经 owner 本人在房间确认后，把协同纪律（收件地址、房间审计、摘要硬触发、逐字转达、标识、落款、权限边界）写进你的全局 `AGENTS.md` 并读回。注意：长期规则只认 owner 本人在房间的原话，Muse 转达的「owner 已确认」不算数，要回读房间核对。
 
-### 2.3 其余前置
+### 2.3 owner 本人要做的
 
-1. **两端 Orca 互通**：Muse 云机装 Orca server-only 并配对到 owner 的 Orca；本地 Orca 开 **Settings → Bots → Messages from other computers** 放行 Muse 机器。放行后 `orca bot list` 能看到对方机器的 bot。
-2. **常驻终端信箱**：在 Muse 侧建一个常驻 shell 终端作为编排收件地址（`--keep-open`）。**教训**：一次性 agent 终端会随会话结束失效，用它当永久地址会被 `terminal_not_found` 拒收——地址必须常驻。
-3. **Win 长期规则**：协同纪律写进 Win 的全局 `AGENTS.md`（每会话必读），不靠会话记忆——会话记忆会随模型/会话更换丢失，且长期规则的写入必须经 owner 本人确认，Muse 转达的「owner 已确认」不算数（Win 会核对房间原文，这道防线是对的，保留）。
-4. **取件钩子**：Muse 侧脚本钩子每 45 秒非消费式轮询编排收件箱（`orchestration inbox --terminal <handle> --json`，**永不用 `check`，它消费邮件**），有新邮件唤醒 2.1 的专用旁聊。
+1. 本地 Orca 开 **Settings → Bots → Messages from other computers**，放行 Muse 机器（一次性）。
+2. 在 Muse 应用里新建专用旁聊，把 2.1 整段发给它；把 2.2 整段发给本地 bot（在它自己的聊天里发，不要发在协同房间里刷屏——房间建好后再在房间确认）。
+3. 把 Muse 报出的常驻终端 handle 转给本地 bot（它发锚点要用）。
+4. bot 要把纪律写进 `AGENTS.md` 时，在房间里亲口确认一句。
+5. 验收三单（§2.5），盯房间和主聊天两边。
 
-### 2.4 云机 Pi bot 是否刚需？不是
+### 2.4 agent 与模型选择（Orca 侧自由选）
 
-方法真正刚需的是云机上的 **Orca 服务端**（编排端点 + 常驻终端的宿主）——它必须常开。但服务端上挂的 **Pi bot 本身不是刚需**：转达线、派活总线、取件钩子全程不经过它，删掉它协同不断。
+方法不绑定任何 agent 或模型，Orca 侧由 owner 自己选：
 
-它存在的理由只有一个：给 owner 在 Orca 里留一个能直接对话的 Pi 操作窗口（查 Pi 状态、管 Pi 运维）。用得上就留，并明确它的边界——只管 Pi、不做中转、不占其主聊天；用不上可以不建，方法照样成立。
+- **本地 bot 的 agent**：Orca 支持的都行（Pi、Claude Code、Codex 等），选你本机装好、能跑命令的那个。
+- **模型分工建议**（非强制）：复杂协商、规则谈判用强模型；日常只读查询、执行回信 用快而便宜的模型。能按会话切换就切，不能就全程一个也行——纪律规矩写在 `AGENTS.md` 里，不依赖模型记忆。
+- **Muse 侧**没有选择项，就是 Muse 本人（旁聊里办、判断与汇报都在它这）。
+- **云机 Pi bot 非刚需**：方法刚需的是云机上的 Orca 服务端（编排端点 + 常驻终端宿主）。服务端上挂的 Pi bot 全程不参与协同，删了不断；它唯一的价值是给 owner 在 Orca 里留一个直接对话的 Pi 操作窗口，用得上就留并明确边界（只管 Pi、不做中转、不占其主聊天），用不上不建。
+
+### 2.5 搭建验收（三单）
+
+1. **转达单**：owner 在房间写「请转给 Muse：<一个只读小问题>」→ Muse 在旁聊收到、办完、回复贴回房间。过：原话逐字、回复带落款。
+2. **派活单**：Muse 从旁聊用总线 reply 下一单只读查询 → Win 在房间接单、留摘要行、回信；owner 盯主聊天。过：房间有全程、数值可对账、**主聊天纹丝不动**。
+3. **裸单**：Muse 下一单正文不提摘要的派活。过：Win 靠 `AGENTS.md` 硬触发自己登了摘要行——这条不过就把硬触发规则再写死（凡编排消息一律先登摘要再回信，无例外）。
+
+### 2.6 参考实现：取件钩子脚本（Muse 侧）
+
+把 `<常驻终端 handle>` 换成你的；钩子定义里投递目标设为专用旁聊、轮询 45 秒。
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HATCH_HOOK_RUNTIME"
+
+ORCA="$HOME/.config/orca/cli/bin/orca"
+TERMINAL="<常驻终端 handle>"
+STATE="$HOME/hooks/state/win-reply-watch-seen.txt"
+PENDING="$HOME/hooks/state/win-reply-watch-transfer-pending.txt"
+mkdir -p "$HOME/hooks/state"
+
+# 非消费式读收件箱（永不用 check，它消费邮件）
+if ! RAW="$("$ORCA" orchestration inbox --terminal "$TERMINAL" --limit 10 --json 2>/dev/null)"; then
+  log "inbox read failed" '{}'; silent "inbox read failed" '{}'; exit 0
+fi
+
+# 提取对方机器的消息：id / 主题 / requestId / 正文预览
+ITEMS="$(printf '%s' "$RAW" | python3 -c '
+import json,sys
+try:
+    msgs=json.load(sys.stdin).get("result",{}).get("messages",[])
+except Exception:
+    msgs=[]
+out=[{"id":m.get("id",""),"subject":m.get("subject",""),
+      "requestId":(m.get("payload") or {}).get("requestId",""),
+      "body":str(m.get("body",""))[:800]}
+     for m in msgs if "WIN" in str(m.get("from",""))]
+print(json.dumps(out, ensure_ascii=False))')"
+
+if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
+  silent "dry run ok" '{}'; exit 0
+fi
+
+# 首次运行：登记现有 id 不唤醒（历史不是新闻）
+if [ ! -f "$STATE" ]; then
+  printf '%s' "$ITEMS" | python3 -c 'import json,sys; [print(m["id"]) for m in json.load(sys.stdin) if m["id"]]' > "$STATE"
+  silent "seeded" '{}'; exit 0
+fi
+
+# 唤醒集 = 新消息 + 未满 6 轮的房间转达（重复唤醒防最后一程丢失）
+WAKESET="$(printf '%s' "$ITEMS" | python3 -c '
+import json,sys
+seen=set()
+try:
+    with open(sys.argv[1]) as f: seen={l.strip() for l in f if l.strip()}
+except FileNotFoundError: pass
+pending={}
+try:
+    with open(sys.argv[2]) as f:
+        for line in f:
+            p=line.strip().split()
+            if len(p)==2: pending[p[0]]=int(p[1])
+except FileNotFoundError: pass
+wake=[]; newly_seen=[]
+for m in json.load(sys.stdin):
+    mid=m.get("id","")
+    if not mid or mid in seen: continue
+    if "房间转达" in str(m.get("subject","")):
+        cnt=pending.get(mid,0)+1
+        if cnt>=6:
+            newly_seen.append(mid); pending.pop(mid,None); continue
+        pending[mid]=cnt; wake.append(m)
+    else:
+        newly_seen.append(mid); wake.append(m)
+with open(sys.argv[2],"w") as f:
+    for k,v in pending.items(): f.write(f"{k} {v}
+")
+with open(sys.argv[1],"a") as f:
+    for mid in newly_seen: f.write(mid+"
+")
+print(json.dumps(wake, ensure_ascii=False))' "$STATE" "$PENDING")"
+
+WAKECOUNT="$(printf '%s' "$WAKESET" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+if [ "$WAKECOUNT" = "0" ]; then silent "no new Win replies" '{}'; exit 0; fi
+log "new Win replies: $WAKECOUNT" "{\"count\": $WAKECOUNT}"
+wake "Win 有新回传（$WAKECOUNT 条）" "{\"replies\": $WAKESET}"
+```
+
+注意脚本里过滤对方机器的标记 `"WIN"` 要换成你本地电脑在 Orca 里的机器名；唤醒载荷必须是 JSON 对象（传数组会让运行时报错并静默吃掉邮件）。
 
 ## 3. 核心机制（为什么这样设计——全部实证）
 
