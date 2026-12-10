@@ -106,14 +106,46 @@ if LIST="$("$ORCA" terminal list 2>/dev/null)"; then
     NEW="$("$ORCA" terminal create --worktree name:muse-mailbox-agent --title "Muse 编排信箱（Win 转达收件）" --keep-open 2>/dev/null | grep -oE 'term_[0-9a-f-]{36}' | head -1 || true)"
     if [ -n "$NEW" ]; then
       sed -i "s|^TERMINAL=.*|TERMINAL=\"$NEW\"|" "$HOME/hooks/scripts/win-reply-watch.sh"
+      # On-demand notify, tightened (owner 2026-12-10 21:29): broadcast the
+      # new address only if Win INITIATED a transfer in the last 24h (stored
+      # address only matters for Win-initiated sends; replies ride the
+      # thread) AND at least 1h since the last broadcast (throttle).
+      LAST_TRANSFER="$(cat "$HOME/hooks/state/win-reply-watch-last-transfer" 2>/dev/null || echo 0)"
+      LAST_NOTIFY="$(cat "$HOME/hooks/state/win-reply-watch-last-notify" 2>/dev/null || echo 0)"
+      NOW_S="$(date +%s)"
+      if [ $(( NOW_S - LAST_TRANSFER )) -le 86400 ] && [ $(( NOW_S - LAST_NOTIFY )) -ge 3600 ]; then
+        date +%s > "$HOME/hooks/state/win-reply-watch-last-notify"
       ORCA_TERMINAL_HANDLE="$NEW" "$ORCA" orchestration reply --id <派活总线锚点 id> --body "本任务由 Muse 交代。
 任务名：编排信箱终端自动重建（新地址通知）
 
 Muse 云机部署替换后常驻终端消失，取件钩子已自动重建。新收件地址：$NEW（旧地址作废）。请同步更新 AGENTS.md §3 收件地址；今后转达与回信一律用新地址。本条由钩子自动发出，无需回复确认。
 
 执行端：Muse（Muse 侧会话 · 经 Orca 编排通道）" >/dev/null 2>&1 || true
+      else
+        log "rebuild notify skipped (no recent Win-initiated transfer or throttled)" "{\"terminal\": \"$NEW\"}"
+      fi
       log "mailbox terminal recreated" "{\"terminal\": \"$NEW\"}"
-      wake "编排信箱终端已自动重建" "{\"terminal_recreated\": \"$NEW\"}"
+      # Silent on success (owner 2026-12-10: rebuilds must not burn tokens):
+      # only wake if the OLD terminal inbox holds unseen WIN mail that would
+      # otherwise be stranded. Failure path below still wakes.
+      OLD_UNSEEN="$("$ORCA" orchestration inbox --terminal "$TERMINAL" --limit 10 --json 2>/dev/null | STATE="$STATE" python3 -c '
+import json,os,sys
+try:
+    msgs=json.load(sys.stdin).get("result",{}).get("messages",[])
+except Exception:
+    msgs=[]
+seen=set()
+try:
+    seen=set(open(os.environ["STATE"]).read().split())
+except Exception:
+    pass
+print(sum(1 for m in msgs if "WIN" in str(m.get("from","")) and m.get("id") not in seen))
+' 2>/dev/null || echo 0)"
+      if [ "${OLD_UNSEEN:-0}" -gt 0 ] 2>/dev/null; then
+        wake "编排信箱终端已自动重建，旧信箱有未读回传" "{\"terminal_recreated\": \"$NEW\", \"old_unseen\": $OLD_UNSEEN}"
+      else
+        silent "mailbox terminal recreated (silent)" "{\"terminal\": \"$NEW\"}"
+      fi
       exit 0
     fi
     log "mailbox terminal missing, recreate failed" '{}'
@@ -149,6 +181,9 @@ for m in msgs:
     })
 print(json.dumps(out, ensure_ascii=False))
 ')"
+
+if [ "$ITEMS" != "[]" ]; then date +%s > "$HOME/hooks/state/win-reply-watch-last-traffic"; fi
+if printf '%s' "$ITEMS" | grep -q '房间转达'; then date +%s > "$HOME/hooks/state/win-reply-watch-last-transfer"; fi
 
 if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
   COUNT="$(printf '%s' "$ITEMS" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
@@ -264,7 +299,7 @@ wake "Win 有新回传（$WAKECOUNT 条）" "{\"replies\": $WAKESET}"
 
 - 钩子只 peek 不 take：读 inbox、判新、唤醒；处理在旁聊里由 Muse 本人做，全过程 owner 可见。
 - **唤醒最后一程可能丢失**（实测两次：钩子准时 wake、日志为证，但结果没送达旁聊）。对策：**房间转达类消息重复唤醒**——每轮轮询都再响，最多约 6 轮（约 5 分钟），直到被处理；Muse 按消息 id 去重，重复唤醒不重复办单。普通回信维持一次性。
-- **终端存活自检（地址会换代）**：Muse 云机约每 1–2 小时一次部署替换，常驻终端 pane 随之消失（服务端自愈、终端不自愈）；实测 inbox 读死终端**不报错、只回空**，靠它发现不了。所以钩子每轮先用 `terminal list` 查存活：服务端可达但 pane 没了 → 自动重建终端、改指脚本、在总线通知 Win 新地址、唤醒 Muse 登记。
+- **终端存活自检（地址会换代）**：常驻终端 pane 会反复消失——云机部署替换清进程是一因，Orca 服务端进程自身反复死是另一因（实测一晚换代 10 次，服务端被内存压力回收、看护拉起，终端 pane 不自愈）；实测 inbox 读死终端**不报错、只回空**，靠它发现不了。所以钩子每轮先用 `terminal list` 查存活：服务端可达但 pane 没了 → 自动重建终端、改指脚本。**重建成功静默**（只记日志、不唤醒 Muse，0 token；仅重建失败或旧信箱有未读回传才出声）。**新地址按需广播**：仅当 Win 最近 24h 内主动转达过（存的地址只对 Win 主动发送有用，回信走 reply 线不依赖地址）且距上次广播 ≥1 小时才在总线通知，否则静默——换代再密也不刷屏。
 - 钩子脚本的 log/wake 载荷必须是 JSON **对象**；传数组会让运行时报错、`set -e` 在登记已见后、唤醒前杀掉脚本，邮件被静默吃掉（实证过的坑）。
 
 ## 5. 纪律规矩（双方共同遵守）
@@ -277,13 +312,13 @@ wake "Win 有新回传（$WAKECOUNT 条）" "{\"replies\": $WAKESET}"
 6. **不编数值**：查不到就老实报查不到；数值要带依据和口径，能与锚点对账。
 7. **权限边界（反向默认）**：owner 在 Muse 旁聊交代派活，本身即为确认——Muse 经总线派的任务 Win 直接执行，不逐单等房间授权。仅三类须 owner 二次确认：硬删（不进回收站的永久删除）、付款、碰凭证/密钥（含读取与回显）；提权不用（UAC 弹窗 owner 本人点）。可逆手法、执行前复验、摘要写明手法与回滚点是执行质量要求，不是授权门槛。执行中冒出三类动作或明显超出派活范围，出范围即停、回信等确认；归类拿不准按需确认处理。长期规则 owner 在旁聊定版、Muse 转达即可落盘并在房间留摘要审计，不要求 owner 亲临房间（授权模型本节亦同）。教训：早期「写入/删除/改配置须 owner 房间点头」的逐单门槛源于一次转述失真，随后泛化成 owner 两头跑——授权句与动作粒度对不上才是卡单根源，反向默认+三类清单才是正解。
 8. **报告归位**：本任务的汇报只进 Muse 专用旁聊 + 协同房间，不进 Muse 主聊天；结果以信箱/机器原件为准，转发件不算已核实。
-9. **地址会换代**：Muse 常驻终端随云机部署替换消失、重建后是新地址。Muse 侧钩子自动重建并在总线发「终端自动重建」通知（带新地址）；Win 收到就改 `AGENTS.md` 收件地址、旧址记入作废清单。没收到通知却发不出去（`terminal_not_found`）时**不要猜地址**：直接用最近一条 Muse 来信的 message id 发 `orchestration reply --id <msg>`（来信能到，说明该终端活着），或在房间请 owner 转告 Muse 发一条。这样只要有 Muse 的来信，就有活的回信通道，不依赖地址准不准。
+9. **地址会换代**：Muse 常驻终端随云机部署替换消失、重建后是新地址。Muse 侧钩子自动重建（成功静默、0 token），新地址按需广播：仅 Win 最近 24h 内主动转达过且距上次广播 ≥1 小时才发「终端自动重建」通知；Win 收到就改 `AGENTS.md` 收件地址、旧址记入作废清单（作废清单用「等历次」包住、不逐个膨胀）。没收到通知却发不出去（`terminal_not_found`）时**不要猜地址**：直接用最近一条 Muse 来信的 message id 发 `orchestration reply --id <msg>`（来信能到，说明该终端活着），或在房间请 owner 转告 Muse 发一条。这样只要有 Muse 的来信，就有活的回信通道，不依赖地址准不准。
 
 ## 6. 故障处理速查
 
 | 症状 | 判定与处理 |
 |---|---|
-| 转达/回信被 `terminal_not_found` 拒 | 收件终端 pane 死了（云机部署替换清进程）。正常情况下钩子自检已自动重建并在总线通知新地址；Win 没收到通知时不要猜地址，用最近一条 Muse 来信的 message id reply，或房间请 owner 转告 |
+| 转达/回信被 `terminal_not_found` 拒 | 收件终端 pane 死了（云机部署替换清进程，或 Orca 服务端进程被内存压力回收后看护拉起——后者一晚可达 10 次）。正常情况下钩子自检已自动重建，新地址按需广播（Win 24h 内主动转达过＋1 小时节流）；Win 没收到通知时不要猜地址，用最近一条 Muse 来信的 message id reply，或房间请 owner 转告 |
 | inbox 读出来是空的、但 Win 说发了 | 死终端的 inbox 读不报错只回空，邮件可能躺在旧地址信箱里。先查终端存活（`terminal list`），再逐个旧地址读 inbox 回收 |
 | 派活卡片出现在 Win 主聊天 | 有人新发了消息给 bot 而不是走总线 reply。停发，改回总线；已占的轮次等它跑完自愈 |
 | 钩子响了但旁聊没动静 | 唤醒最后一程丢失。转达类已靠重复唤醒兜底；仍漏则 owner 戳一下，Muse 手动读 inbox 取件处理 |
